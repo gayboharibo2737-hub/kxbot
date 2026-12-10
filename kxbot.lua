@@ -1,6 +1,6 @@
--- KXBot v4 - chat bot + GUI + smart/AI replies + whitelist commands
+-- KXBot v5 - chat bot + GUI + smart/AI replies + 3 ranks
 -- Client-side script. It sends normal chat messages and can move YOUR OWN character
--- (whitelisted players only). It never changes other players or the game.
+-- for ranked players only. It never changes other players or the game.
 
 local Players = game:GetService("Players")
 local TextChatService = game:GetService("TextChatService")
@@ -22,7 +22,6 @@ local AI_MODEL = "claude-haiku-5-5"  -- fast and cheap. For smarter replies: "cl
 ----------------------------------------------------------------
 -- STARTUP
 ----------------------------------------------------------------
--- Unload an older copy if you run the script twice
 local env = (getgenv and getgenv()) or _G
 if env.KXBotUnload then pcall(env.KXBotUnload) end
 
@@ -41,6 +40,8 @@ if API_KEY == "" and canFile then
     end)
 end
 
+local httpReq = (syn and syn.request) or http_request or request or (http and http.request)
+
 ----------------------------------------------------------------
 -- SETTINGS (auto-saved if your executor supports writefile)
 ----------------------------------------------------------------
@@ -49,15 +50,22 @@ local DEFAULTS = {
     BotOn = true, Welcome = true, Goodbye = true, TriggerReply = true,
     Smalltalk = true, Greetings = true, Commands = true, OwnerReplies = true,
     JoinCounter = true, Milestones = true, Announce = false,
-    SmartReply = true, ReplyAll = false, AIMode = false, WLCommands = true,
+    SmartReply = true, ReplyAll = false, AIMode = false,
+    WLCommands = true, RankWelcome = true, LockedReply = true,
     Trigger = "kxbot", BotName = "KXBot", Prefix = "!",
     UserCooldown = 4, SendDelay = 1.5, AnnounceInterval = 300,
     WelcomeMsg = "Welcome to the server, {name}! 👋",
     WelcomeBackMsg = "Welcome back, {name}! 👋",
     GoodbyeMsg = "Cya later, {name}! 👋",
+    WelcomeWL = "✅ {name} the Whitelisted member just joined!",
+    WelcomeCaptain = "⚓ Captain {name} has boarded the server!",
+    WelcomeLegend = "👑 LEGEND {name} HAS ARRIVED! Everybody bow! 🔥",
+    GoodbyeWL = "✅ {name} has left. See you soon!",
+    GoodbyeCaptain = "⚓ Captain {name} has left the ship. Safe travels!",
+    GoodbyeLegend = "👑 The legend {name} has left the building... 🫡",
     AnnounceMsg = "Type !help to see what I can do! 🤖",
     Ignored = {},
-    Whitelist = {},
+    Whitelist = {}, -- entries: { id, name, nick, rank }  rank 1=Whitelisted 2=Captain 3=Legend
     DisabledCmds = { roast = true },
 }
 
@@ -130,6 +138,31 @@ local function isIgnored(plr)
     return false
 end
 
+-- Ranks: 0 = normal, 1 = Whitelisted, 2 = Captain, 3 = Legend, 4 = Owner (you)
+local RANKS = {
+    [1] = { name = "Whitelisted", icon = "✅" },
+    [2] = { name = "Captain", icon = "⚓" },
+    [3] = { name = "Legend", icon = "👑" },
+    [4] = { name = "Owner", icon = "🛠️" },
+}
+local function rankOf(plr)
+    if plr == LocalPlayer then return 4 end
+    for _, e in ipairs(S.Whitelist) do
+        if e.id == plr.UserId then return math.clamp(math.floor(tonumber(e.rank) or 1), 1, 3) end
+    end
+    return 0
+end
+local function rankName(rk) return RANKS[rk] and RANKS[rk].name or "Player" end
+local function rankIcon(rk) return RANKS[rk] and RANKS[rk].icon or "" end
+local function isWhitelisted(plr) return rankOf(plr) >= 1 end
+
+local function nickFor(plr)
+    for _, e in ipairs(S.Whitelist) do
+        if e.id == plr.UserId and e.nick and e.nick ~= "" then return e.nick end
+    end
+end
+local function dn(plr) return nickFor(plr) or plr.DisplayName end
+
 local function formatTime(sec)
     return ("%dh %dm %ds"):format(math.floor(sec / 3600), math.floor(sec % 3600 / 60), sec % 60)
 end
@@ -190,11 +223,16 @@ local function isOwnBotMessage(text)
     return false
 end
 
+local pauseUntil = 0
+local priorityMode = false
 local queue, sending, recent = {}, false, {}
-local function say(msg)
+
+-- force = send even while paused, front = jump the queue (Legends do this automatically)
+local function say(msg, force, front)
     if not alive or not S.BotOn or type(msg) ~= "string" or msg == "" then return end
+    if not force and os.clock() < pauseUntil then return end
     if #queue >= 12 then return end
-    table.insert(queue, msg)
+    if front or priorityMode then table.insert(queue, 1, msg) else table.insert(queue, msg) end
     if sending then return end
     sending = true
     task.spawn(function()
@@ -263,10 +301,7 @@ local facts = {
     "A day on Venus is longer than its year.",
     "Sharks existed before trees.",
 }
-local eightBall = {
-    "Yes.", "No.", "Definitely!", "Not a chance.",
-    "Ask again later.", "Probably.", "Doubtful.", "100% yes.",
-}
+local eightBall = { "Yes.", "No.", "Definitely!", "Not a chance.", "Ask again later.", "Probably.", "Doubtful.", "100% yes." }
 local fortunes = {
     "You will find an amazing item soon. 🔮",
     "A great friend is about to join your server.",
@@ -298,14 +333,30 @@ local triviaQs = {
 }
 local scrambleWords = { "roblox", "avatar", "server", "builder", "player", "gaming", "keyboard", "teleport", "lobby", "island" }
 local hangmanWords = { "robux", "avatar", "tycoon", "server", "simulator", "explorer", "puzzle", "castle", "dragon", "galaxy" }
+local wyrQs = {
+    { "be able to fly", "be able to turn invisible" },
+    { "never experience lag again", "never see a loading screen again" },
+    { "have unlimited Robux for one day", "have one super rare item forever" },
+    { "be the fastest runner in every game", "be the best builder in every game" },
+    { "talk to animals", "speak every language" },
+    { "live in a treehouse", "live in a castle" },
+    { "only eat pizza forever", "only eat tacos forever" },
+    { "have a pet dragon", "have a pet robot" },
+    { "explore the deep ocean", "explore outer space" },
+    { "only play obbies", "only play tycoons" },
+    { "be a ninja", "be a wizard" },
+    { "have super strength", "have super speed" },
+    { "go back in time", "see the future" },
+    { "always win at hide and seek", "always win at tag" },
+}
 
 ----------------------------------------------------------------
 -- GAME STATE
 ----------------------------------------------------------------
 local scores = {} -- [userId] = {name, pts}
 local function addPoint(plr)
-    scores[plr.UserId] = scores[plr.UserId] or { name = plr.DisplayName, pts = 0 }
-    scores[plr.UserId].name = plr.DisplayName
+    scores[plr.UserId] = scores[plr.UserId] or { name = dn(plr), pts = 0 }
+    scores[plr.UserId].name = dn(plr)
     scores[plr.UserId].pts += 1
     return scores[plr.UserId].pts
 end
@@ -316,7 +367,7 @@ local function sortedScores()
     return arr
 end
 
-local trivia, scramble, hangman, numgame
+local trivia, scramble, hangman, numgame, wyr
 
 local function checkAnswers(speaker, text)
     local n = norm(text)
@@ -324,7 +375,7 @@ local function checkAnswers(speaker, text)
         for _, a in ipairs(trivia.ans) do
             if n:find(norm(a), 1, true) then
                 trivia = nil
-                say(("✅ %s got it! The answer was %s. (%d pts)"):format(speaker.DisplayName, a, addPoint(speaker)))
+                say(("✅ %s got it! The answer was %s. (%d pts)"):format(dn(speaker), a, addPoint(speaker)))
                 return true
             end
         end
@@ -332,7 +383,7 @@ local function checkAnswers(speaker, text)
     if scramble and n == norm(scramble.word) then
         local w = scramble.word
         scramble = nil
-        say(("✅ %s unscrambled it: %s! (%d pts)"):format(speaker.DisplayName, w, addPoint(speaker)))
+        say(("✅ %s unscrambled it: %s! (%d pts)"):format(dn(speaker), w, addPoint(speaker)))
         return true
     end
     return false
@@ -439,18 +490,13 @@ local joinCount = 0
 local milestoneDone = {}
 
 ----------------------------------------------------------------
--- WHITELIST + MOVEMENT (moves only YOUR character)
+-- RANK TOOLS + MOVEMENT (moves only YOUR character)
 ----------------------------------------------------------------
-local savedPos = {} -- [userId] = CFrame (kept for this session)
-local followToken
-
-local function isWhitelisted(plr)
-    if plr == LocalPlayer then return true end
-    for _, e in ipairs(S.Whitelist) do
-        if e.id == plr.UserId then return true end
-    end
-    return false
-end
+local waypoints = {} -- [userId] = { [name] = CFrame } (kept for this session)
+local followToken, followName
+local prevCF
+local mutedIds = {}
+local refreshWLHook, syncUI -- set later by the GUI
 
 local function resolveUser(name)
     name = name:gsub("^%s+", "")
@@ -477,20 +523,25 @@ end
 local function teleportTo(cf)
     local _, hrp = myParts()
     if not hrp then return false end
+    prevCF = hrp.CFrame
     hrp.AssemblyLinearVelocity = Vector3.zero
     hrp.CFrame = cf
     return true
 end
 
-local function stopFollow() followToken = nil end
+local function stopFollow()
+    followToken = nil
+    followName = nil
+end
 
-local function startFollow(target, byOwner)
+local function startFollow(target, anyone)
     local tok = {}
     followToken = tok
+    followName = dn(target)
     task.spawn(function()
         while alive and followToken == tok do
-            if not target.Parent or (not byOwner and not isWhitelisted(target)) then
-                if followToken == tok then followToken = nil end
+            if not target.Parent or (not anyone and not isWhitelisted(target)) then
+                if followToken == tok then stopFollow() end
                 break
             end
             local hum, myHRP = myParts()
@@ -506,37 +557,45 @@ local function startFollow(target, byOwner)
     end)
 end
 
--- Only whitelisted players (and you) pass. Everyone else gets a polite no.
-local function wlGate(plr, what)
-    if not S.WLCommands then return false end
-    if isWhitelisted(plr) then
-        addLog("sys", plr.DisplayName .. " used !" .. what)
-        return true
-    end
-    say(("Sorry %s, that command is whitelist-only. 🔒"):format(plr.DisplayName))
-    return false
-end
-
--- You can pass a target name (e.g. !come Bob). Everyone else always targets themselves.
+-- Legends and the owner can name another player. Everyone else always targets themselves.
 local function wlTarget(plr, args)
-    if plr == LocalPlayer and args[1] then return findPlayer(args[1]) end
+    if args[1] and rankOf(plr) >= 3 then return findPlayer(args[1]) end
     return plr
 end
 
+local function emote(name)
+    local hum = myParts()
+    if not hum then return false end
+    local ok, res = pcall(function() return hum:PlayEmote(name) end)
+    return ok and res ~= false
+end
+
+local function onoff(arg)
+    arg = (arg or ""):lower()
+    if arg == "on" then return true elseif arg == "off" then return false end
+    return nil
+end
+
 ----------------------------------------------------------------
--- COMMANDS
+-- COMMANDS   cmd(name, fn, noCooldown, minRank)
 ----------------------------------------------------------------
 local commands, cmdOrder = {}, {}
-local function cmd(name, fn, nocd)
-    commands[name] = { fn = fn, nocd = nocd }
+local function cmd(name, fn, nocd, minRank)
+    commands[name] = { fn = fn, nocd = nocd, minRank = minRank or 0 }
     table.insert(cmdOrder, name)
 end
 
-cmd("help", function()
+cmd("help", function(plr)
+    local rk = rankOf(plr)
     say("📋 Info: !time !players !game !uptime !me !friend <name> !stats !top !about")
     say("🎉 Fun: !joke !fact !flip !roll [sides] !8ball <q> !fortune !compliment <name> !ship <a> <b> !rate <thing> !rps <r/p/s>")
-    say("🎮 Games: !trivia !scramble !hangman (!hm <letter>) !numgame (!guess <n>) | 🧮 !calc <math> | Chat with me by saying '" .. S.Trigger .. "'")
-    say("🔐 Whitelist only: !follow !unfollow !come !save !summon")
+    say("🎮 Games: !trivia !scramble !hangman (!hm <letter>) !numgame (!guess <n>) !wyr (!a / !b) | 🧮 !calc <math> | Say '" .. S.Trigger .. "' to chat")
+    if S.WLCommands then
+        if rk >= 1 then say("✅ Whitelisted: !follow !unfollow !come !save !summon") end
+        if rk >= 2 then say("⚓ Captain: !save <name> !summon <name> !waypoints !back !stay !status !dance !wave !sit !jump") end
+        if rk >= 3 then say("👑 Legend: !goto/!come/!follow <player> !pause [min] !resume !mute/!unmute <player> !announce !skip !ai on/off !reply on/off !ranks") end
+        if rk >= 4 then say("🛠️ Owner: !rank <username> <legend/captain/whitelist/none>") end
+    end
 end)
 cmd("time", function() say("Server time (UTC): " .. os.date("!%H:%M:%S")) end)
 cmd("players", function() say(("There are %d players in this server."):format(#Players:GetPlayers())) end)
@@ -550,13 +609,15 @@ cmd("game", function()
     say("We're playing: " .. gameName)
 end)
 cmd("uptime", function() say("I've been online for " .. formatTime(os.time() - startTime) .. ".") end)
-cmd("about", function(plr)
+cmd("about", function()
     say(("I'm %s, a chat bot made by %s. Say '%s' to chat or use !help."):format(S.BotName, LocalPlayer.DisplayName, S.Trigger))
 end)
 cmd("me", function(plr)
     local rec = seen[plr.UserId] or { joins = 1, msgs = 0 }
     local sc = scores[plr.UserId] and scores[plr.UserId].pts or 0
-    say(("%s: %d messages seen, %d game points, joined %d time(s) this session."):format(plr.DisplayName, rec.msgs, sc, rec.joins))
+    local rk = rankOf(plr)
+    say(("%s: %d messages seen, %d game points, joined %d time(s) this session.%s"):format(
+        dn(plr), rec.msgs, sc, rec.joins, rk > 0 and (" Rank: " .. rankIcon(rk) .. " " .. rankName(rk)) or ""))
 end)
 cmd("friend", function(plr, args)
     if not args[1] then say("Usage: !friend <player name>") return end
@@ -565,7 +626,7 @@ cmd("friend", function(plr, args)
     if target == LocalPlayer then say("That's my owner, the one running me! 😄") return end
     local ok, res = pcall(function() return LocalPlayer:IsFriendsWith(target.UserId) end)
     if ok then
-        say(target.DisplayName .. (res and " is" or " is not") .. " friends with " .. LocalPlayer.DisplayName .. ".")
+        say(dn(target) .. (res and " is" or " is not") .. " friends with " .. LocalPlayer.DisplayName .. ".")
     else
         say("Couldn't check that right now.")
     end
@@ -583,26 +644,26 @@ end)
 
 cmd("joke", function() say(pick(jokes)) end)
 cmd("fact", function() say(pick(facts)) end)
-cmd("fortune", function(plr) say("🔮 " .. pick(fortunes)) end)
-cmd("flip", function(plr) say(("%s flipped a coin: %s"):format(plr.DisplayName, math.random(2) == 1 and "Heads" or "Tails")) end)
+cmd("fortune", function() say("🔮 " .. pick(fortunes)) end)
+cmd("flip", function(plr) say(("%s flipped a coin: %s"):format(dn(plr), math.random(2) == 1 and "Heads" or "Tails")) end)
 cmd("roll", function(plr, args)
     local sides = math.clamp(math.floor(tonumber(args[1]) or 6), 2, 1000)
-    say(("%s rolled a d%d and got %d 🎲"):format(plr.DisplayName, sides, math.random(sides)))
+    say(("%s rolled a d%d and got %d 🎲"):format(dn(plr), sides, math.random(sides)))
 end)
 cmd("8ball", function(plr, args)
     if #args == 0 then
-        say(plr.DisplayName .. ", ask me a question first! e.g. !8ball will I win?")
+        say(dn(plr) .. ", ask me a question first! e.g. !8ball will I win?")
     else
         say("🎱 " .. pick(eightBall))
     end
 end)
 cmd("compliment", function(plr, args)
     local target = (args[1] and findPlayer(args[1])) or plr
-    say(fmt(pick(compliments), { name = target.DisplayName }))
+    say(fmt(pick(compliments), { name = dn(target) }))
 end)
 cmd("roast", function(plr, args)
     local target = (args[1] and findPlayer(args[1])) or plr
-    say(fmt(pick(roasts), { name = target.DisplayName }))
+    say(fmt(pick(roasts), { name = dn(target) }))
 end)
 cmd("ship", function(plr, args)
     local a = (args[1] and findPlayer(args[1])) or plr
@@ -610,7 +671,7 @@ cmd("ship", function(plr, args)
     if not b then say("Usage: !ship <player1> <player2>") return end
     local x, y = a.Name:lower(), b.Name:lower()
     if x > y then x, y = y, x end
-    say(("💘 %s + %s = %d%% compatible!"):format(a.DisplayName, b.DisplayName, hash(x .. y) % 101))
+    say(("💘 %s + %s = %d%% compatible!"):format(dn(a), dn(b), hash(x .. y) % 101))
 end)
 cmd("rate", function(plr, args)
     if #args == 0 then say("Usage: !rate <anything>") return end
@@ -630,7 +691,7 @@ cmd("rps", function(plr, args)
     if not mine then say("Usage: !rps rock / paper / scissors") return end
     local bot = pick({ "rock", "paper", "scissors" })
     local beats = { rock = "scissors", paper = "rock", scissors = "paper" }
-    local result = mine == bot and "It's a tie!" or (beats[mine] == bot and plr.DisplayName .. " wins! 🎉" or "I win! 😎")
+    local result = mine == bot and "It's a tie!" or (beats[mine] == bot and dn(plr) .. " wins! 🎉" or "I win! 😎")
     say(("%s vs %s - %s"):format(mine, bot, result))
 end, true)
 
@@ -673,7 +734,7 @@ cmd("hm", function(plr, args)
         if g == hangman.word then
             local w = hangman.word
             hangman = nil
-            say(("🎉 %s solved it! The word was %s (%d pts)"):format(plr.DisplayName, w, addPoint(plr)))
+            say(("🎉 %s solved it! The word was %s (%d pts)"):format(dn(plr), w, addPoint(plr)))
         else
             hangman.wrong += 1
         end
@@ -689,7 +750,7 @@ cmd("hm", function(plr, args)
         elseif not hmDisplay():find("_", 1, true) then
             local w = hangman.word
             hangman = nil
-            say(("🎉 %s completed it! The word was %s (%d pts)"):format(plr.DisplayName, w, addPoint(plr)))
+            say(("🎉 %s completed it! The word was %s (%d pts)"):format(dn(plr), w, addPoint(plr)))
         else
             say("🪢 " .. hmDisplay() .. " | wrong: " .. hangman.wrong .. "/6")
         end
@@ -708,62 +769,246 @@ cmd("guess", function(plr, args)
     if g == numgame.num then
         local tries = numgame.tries
         numgame = nil
-        say(("🎉 %s got it in %d tries! (%d pts)"):format(plr.DisplayName, tries, addPoint(plr)))
+        say(("🎉 %s got it in %d tries! (%d pts)"):format(dn(plr), tries, addPoint(plr)))
     elseif g < numgame.num then
-        say(plr.DisplayName .. ": higher ⬆️")
+        say(dn(plr) .. ": higher ⬆️")
     else
-        say(plr.DisplayName .. ": lower ⬇️")
+        say(dn(plr) .. ": lower ⬇️")
     end
 end, true)
 
--- Whitelist-only commands
+-- Would You Rather
+cmd("wyr", function()
+    if wyr then
+        say("🤔 Vote now: A) " .. wyr.a .. " or B) " .. wyr.b .. " (use !a or !b)")
+        return
+    end
+    local q = pick(wyrQs)
+    local tok = {}
+    wyr = { a = q[1], b = q[2], votes = {}, tok = tok }
+    say("🤔 Would you rather... A) " .. q[1] .. " or B) " .. q[2] .. "? Vote with !a or !b (30s)")
+    task.delay(30, function()
+        if alive and wyr and wyr.tok == tok then
+            local ca, cb = 0, 0
+            for _, v in pairs(wyr.votes) do
+                if v == "a" then ca += 1 else cb += 1 end
+            end
+            local result
+            if ca + cb == 0 then
+                result = "Nobody voted 😅"
+            elseif ca == cb then
+                result = ("It's a tie! %d - %d 🤝"):format(ca, cb)
+            else
+                result = ("%s wins! A: %d, B: %d 🎉"):format(ca > cb and "A" or "B", ca, cb)
+            end
+            say("📊 Results: " .. result)
+            wyr = nil
+        end
+    end)
+end)
+local function wyrVote(plr, choice)
+    if not wyr then say("No question running. Start one with !wyr") return end
+    wyr.votes[plr.UserId] = choice -- one vote each, changing your vote is allowed
+    addLog("sys", dn(plr) .. " voted " .. choice:upper())
+end
+cmd("a", function(plr) wyrVote(plr, "a") end, true)
+cmd("b", function(plr) wyrVote(plr, "b") end, true)
+
+----------------------------------------------------------------
+-- RANK 1: WHITELISTED
+----------------------------------------------------------------
 cmd("follow", function(plr, args)
-    if not wlGate(plr, "follow") then return end
     local target = wlTarget(plr, args)
     if not target then say("I can't find that player.") return end
     if target == LocalPlayer then say("I can't follow myself 😄") return end
-    startFollow(target, plr == LocalPlayer)
-    say(("👣 Following %s! Say !unfollow to stop."):format(target.DisplayName))
-end)
-cmd("unfollow", function(plr)
-    if not wlGate(plr, "unfollow") then return end
+    startFollow(target, target ~= plr)
+    say(("👣 Following %s! Say !unfollow to stop."):format(dn(target)))
+end, false, 1)
+cmd("unfollow", function()
     if followToken then
         stopFollow()
         say("🛑 Stopped following.")
     else
         say("I'm not following anyone right now.")
     end
-end)
+end, false, 1)
 cmd("come", function(plr, args)
-    if not wlGate(plr, "come") then return end
     local target = wlTarget(plr, args)
     if not target then say("I can't find that player.") return end
     if target == LocalPlayer then say("I can't come to myself 😄") return end
     local hrp = hrpOf(target)
-    if not hrp then say("I can't see " .. target.DisplayName .. "'s character right now.") return end
+    if not hrp then say("I can't see " .. dn(target) .. "'s character right now.") return end
     if teleportTo(hrp.CFrame * CFrame.new(0, 0, 4)) then
-        say(("🌀 On my way, %s!"):format(target.DisplayName))
+        say(("🌀 On my way, %s!"):format(dn(target)))
     else
         say("My character isn't ready yet. Try again in a second.")
     end
-end)
-cmd("save", function(plr)
-    if not wlGate(plr, "save") then return end
+end, false, 1)
+
+local function wpName(plr, args)
+    if not args[1] then return "default" end
+    if rankOf(plr) < 2 then return nil, "Named waypoints need the Captain rank or higher." end
+    local n = args[1]:lower():match("^%w+$")
+    if not n or #n > 12 then return nil, "Waypoint names must be 1-12 letters or numbers." end
+    return n
+end
+cmd("save", function(plr, args)
+    local n, err = wpName(plr, args)
+    if not n then say(err) return end
     local hrp = hrpOf(plr)
     if not hrp then say("I can't see your character right now.") return end
-    savedPos[plr.UserId] = hrp.CFrame
-    say(("📍 Saved your position, %s! Use !summon to send me there."):format(plr.DisplayName))
-end)
-cmd("summon", function(plr)
-    if not wlGate(plr, "summon") then return end
-    local cf = savedPos[plr.UserId]
-    if not cf then say("You haven't saved a spot yet. Use !save first.") return end
+    local wp = waypoints[plr.UserId] or {}
+    waypoints[plr.UserId] = wp
+    local count = 0
+    for _ in pairs(wp) do count += 1 end
+    if not wp[n] and count >= 5 then say("You can save up to 5 spots. Reuse a name to overwrite one.") return end
+    wp[n] = hrp.CFrame
+    if n == "default" then
+        say(("📍 Saved your position, %s! Use !summon to send me there."):format(dn(plr)))
+    else
+        say(("📍 Saved '%s', %s! Use !summon %s to send me there."):format(n, dn(plr), n))
+    end
+end, false, 1)
+cmd("summon", function(plr, args)
+    local n, err = wpName(plr, args)
+    if not n then say(err) return end
+    local cf = waypoints[plr.UserId] and waypoints[plr.UserId][n]
+    if not cf then
+        say(n == "default" and "You haven't saved a spot yet. Use !save first." or ("You don't have a spot called '" .. n .. "'."))
+        return
+    end
     if teleportTo(cf) then
-        say(("✨ Teleported to your saved spot, %s!"):format(plr.DisplayName))
+        say(("✨ Teleported to your saved spot, %s!"):format(dn(plr)))
     else
         say("My character isn't ready yet. Try again in a second.")
     end
-end)
+end, false, 1)
+
+----------------------------------------------------------------
+-- RANK 2: CAPTAIN
+----------------------------------------------------------------
+cmd("waypoints", function(plr)
+    local names = {}
+    for k in pairs(waypoints[plr.UserId] or {}) do table.insert(names, k) end
+    table.sort(names)
+    say(#names == 0 and "You have no saved spots. Use !save <name>." or ("📍 Your spots: " .. table.concat(names, ", ")))
+end, false, 2)
+cmd("back", function()
+    if not prevCF then say("I haven't teleported anywhere yet.") return end
+    if teleportTo(prevCF) then say("↩️ Went back.") else say("My character isn't ready yet.") end
+end, false, 2)
+cmd("stay", function()
+    stopFollow()
+    local hum, hrp = myParts()
+    if hum and hrp then hum:MoveTo(hrp.Position) end
+    say("🧍 Staying put.")
+end, false, 2)
+cmd("status", function()
+    say(("📊 Following: %s | AI: %s | Reply-all: %s | Paused: %s | Uptime: %s"):format(
+        followName or "nobody", (S.AIMode and API_KEY ~= "") and "on" or "off", S.ReplyAll and "on" or "off",
+        os.clock() < pauseUntil and "yes" or "no", formatTime(os.time() - startTime)))
+end, false, 2)
+cmd("dance", function() if not emote("dance") then say("I couldn't dance. Emotes need an R15 avatar.") end end, false, 2)
+cmd("wave", function() if not emote("wave") then say("I couldn't wave. Emotes need an R15 avatar.") end end, false, 2)
+cmd("sit", function() local hum = myParts() if hum then hum.Sit = true end end, false, 2)
+cmd("jump", function() local hum = myParts() if hum then hum.Jump = true end end, false, 2)
+
+----------------------------------------------------------------
+-- RANK 3: LEGEND
+----------------------------------------------------------------
+cmd("goto", function(plr, args)
+    local target = args[1] and findPlayer(args[1])
+    if not target then say("Usage: !goto <player>") return end
+    if target == LocalPlayer then say("I'm already here 😄") return end
+    local hrp = hrpOf(target)
+    if not hrp then say("I can't see " .. dn(target) .. "'s character right now.") return end
+    if teleportTo(hrp.CFrame * CFrame.new(0, 0, 4)) then
+        say(("🌀 Teleporting to %s!"):format(dn(target)))
+    else
+        say("My character isn't ready yet. Try again in a second.")
+    end
+end, false, 3)
+cmd("pause", function(plr, args)
+    local mins = math.floor(math.clamp(tonumber(args[1]) or 5, 1, 60))
+    say(("⏸️ Going quiet for %d minute(s). A Legend can use !resume."):format(mins), true)
+    pauseUntil = os.clock() + mins * 60
+end, true, 3)
+cmd("resume", function()
+    pauseUntil = 0
+    say("▶️ I'm back!", true)
+end, true, 3)
+cmd("mute", function(plr, args)
+    local t = args[1] and findPlayer(args[1])
+    if not t then say("Usage: !mute <player>") return end
+    if rankOf(t) >= rankOf(plr) then say("I can't mute someone of equal or higher rank.") return end
+    mutedIds[t.UserId] = true
+    say(("🔇 I'll ignore %s until you use !unmute."):format(dn(t)))
+end, false, 3)
+cmd("unmute", function(plr, args)
+    local t = args[1] and findPlayer(args[1])
+    if not t then say("Usage: !unmute <player>") return end
+    mutedIds[t.UserId] = nil
+    say(("🔊 I'm listening to %s again."):format(dn(t)))
+end, false, 3)
+cmd("announce", function() say(S.AnnounceMsg) end, false, 3)
+cmd("skip", function()
+    table.clear(queue)
+    say("🧹 Cleared my message queue.")
+end, false, 3)
+cmd("ai", function(plr, args)
+    local v = onoff(args[1])
+    if v == nil then say("Usage: !ai on / off") return end
+    if v and (API_KEY == "" or not httpReq) then say("AI mode needs an API key and an executor that allows HTTP requests.") return end
+    S.AIMode = v
+    saveSettings()
+    if syncUI then syncUI() end
+    say("🤖 AI mode is now " .. (v and "ON" or "OFF") .. ".")
+end, false, 3)
+cmd("reply", function(plr, args)
+    local v = onoff(args[1])
+    if v == nil then say("Usage: !reply on / off") return end
+    S.ReplyAll = v
+    saveSettings()
+    if syncUI then syncUI() end
+    say("💬 Reply-to-everyone is now " .. (v and "ON" or "OFF") .. ".")
+end, false, 3)
+cmd("ranks", function()
+    local groups = { {}, {}, {} }
+    for _, e in ipairs(S.Whitelist) do
+        local r = math.clamp(math.floor(tonumber(e.rank) or 1), 1, 3)
+        table.insert(groups[r], (e.nick and e.nick ~= "") and e.nick or e.name)
+    end
+    local parts = {}
+    for r = 3, 1, -1 do
+        if #groups[r] > 0 then table.insert(parts, RANKS[r].icon .. " " .. table.concat(groups[r], ", ")) end
+    end
+    say(#parts == 0 and "No ranks have been given out yet." or table.concat(parts, " | "))
+end, false, 3)
+
+----------------------------------------------------------------
+-- RANK 4: OWNER (you)
+----------------------------------------------------------------
+local rankWords = { legend = 3, captain = 2, whitelist = 1, whitelisted = 1, none = 0, remove = 0 }
+cmd("rank", function(plr, args)
+    local rk = rankWords[(args[2] or ""):lower()]
+    if not args[1] or rk == nil then say("Usage: !rank <username> <legend/captain/whitelist/none>") return end
+    local id, nm = resolveUser(args[1])
+    if not id then say("I can't find that username.") return end
+    for i, e in ipairs(S.Whitelist) do
+        if e.id == id then
+            if rk == 0 then table.remove(S.Whitelist, i) else e.rank = rk end
+            saveSettings()
+            if refreshWLHook then refreshWLHook() end
+            say(rk == 0 and (nm .. " no longer has a rank.") or ("%s %s is now %s!"):format(rankIcon(rk), nm, rankName(rk)))
+            return
+        end
+    end
+    if rk == 0 then say(nm .. " doesn't have a rank.") return end
+    table.insert(S.Whitelist, { id = id, name = nm, nick = "", rank = rk })
+    saveSettings()
+    if refreshWLHook then refreshWLHook() end
+    say(("%s %s is now %s!"):format(rankIcon(rk), nm, rankName(rk)))
+end, true, 4)
 
 ----------------------------------------------------------------
 -- BRAIN: replies to anything (smart rules + optional real AI)
@@ -777,8 +1022,6 @@ local function pickNR(key, list) -- pick without repeating the last choice
     lastPick[key] = i
     return list[i]
 end
-
-local httpReq = (syn and syn.request) or http_request or request or (http and http.request)
 
 local repeatReplies = {
     "You already asked me that, {name} 😄", "Asking again won't change my answer 😂",
@@ -926,7 +1169,7 @@ local function aiAsk(speaker, text, fallbackText)
         pcall(function()
             local hist = aiHistory[speaker.UserId] or {}
             aiHistory[speaker.UserId] = hist
-            table.insert(hist, { role = "user", content = speaker.DisplayName .. ": " .. text:sub(1, 300) })
+            table.insert(hist, { role = "user", content = dn(speaker) .. ": " .. text:sub(1, 300) })
             while #hist > 6 do table.remove(hist, 1) end
             while hist[1] and hist[1].role ~= "user" do table.remove(hist, 1) end
             local res = httpReq({
@@ -1015,23 +1258,31 @@ end
 ----------------------------------------------------------------
 local lastReply = {}
 local function cooling(speaker, now)
+    if rankOf(speaker) >= 2 then return false end -- Captains and above have no cooldown
     local t = lastReply[speaker.UserId]
     return t and now - t < S.UserCooldown
 end
 
-local function onChat(speaker, text)
-    if not alive or not speaker or type(text) ~= "string" then return end
+local function lockedMsg(plr, need)
+    if rankOf(plr) == 0 then
+        return ("Sorry %s, that command is whitelist-only. 🔒"):format(dn(plr))
+    end
+    return ("Sorry %s, that needs the %s rank or higher. 🔒"):format(dn(plr), rankName(need))
+end
+
+local function handleChat(speaker, text)
     if speaker == LocalPlayer and isOwnBotMessage(text) then return end
 
     addLog("chat", speaker.DisplayName .. ": " .. text)
     local rec = seen[speaker.UserId]
     if rec then rec.msgs += 1 end
-    if not S.BotOn or isIgnored(speaker) then return end
+    if not S.BotOn or isIgnored(speaker) or mutedIds[speaker.UserId] then return end
+    if os.clock() < pauseUntil and rankOf(speaker) < 3 then return end
     if checkAnswers(speaker, text) then return end
 
     local now = os.clock()
     local lower = text:lower()
-    local name = speaker.DisplayName
+    local name = dn(speaker)
     local isOwner = speaker == LocalPlayer
     local vars = { name = name, owner = LocalPlayer.DisplayName, bot = S.BotName }
 
@@ -1042,11 +1293,24 @@ local function onChat(speaker, text)
         local c = table.remove(words, 1)
         c = c and c:lower()
         local entry = c and commands[c]
-        if entry and not S.DisabledCmds[c] and (entry.nocd or not cooling(speaker, now)) then
-            lastReply[speaker.UserId] = now
-            stats.cmds += 1
-            local ok, err = pcall(entry.fn, speaker, words)
-            if not ok then addLog("sys", "command error: " .. tostring(err)) end
+        if entry and not S.DisabledCmds[c] then
+            local need = entry.minRank or 0
+            local rk = rankOf(speaker)
+            if need > 0 and not S.WLCommands and rk < 4 then return end
+            if rk < need then
+                if need < 4 and S.LockedReply and not cooling(speaker, now) then
+                    lastReply[speaker.UserId] = now
+                    say(lockedMsg(speaker, need))
+                end
+                return
+            end
+            if entry.nocd or not cooling(speaker, now) then
+                lastReply[speaker.UserId] = now
+                stats.cmds += 1
+                if need > 0 then addLog("sys", name .. " used !" .. c) end
+                local ok, err = pcall(entry.fn, speaker, words)
+                if not ok then addLog("sys", "command error: " .. tostring(err)) end
+            end
         end
         return
     end
@@ -1108,6 +1372,15 @@ local function onChat(speaker, text)
     end
 end
 
+-- Legends and the owner get their replies at the front of the queue
+local function onChat(speaker, text)
+    if not alive or not speaker or type(text) ~= "string" then return end
+    priorityMode = rankOf(speaker) >= 3
+    local ok, err = pcall(handleChat, speaker, text)
+    priorityMode = false
+    if not ok then addLog("sys", "chat error: " .. tostring(err)) end
+end
+
 ----------------------------------------------------------------
 -- GUI
 ----------------------------------------------------------------
@@ -1115,18 +1388,32 @@ local gui = Instance.new("ScreenGui")
 gui.Name = "KXBotGui"
 gui.ResetOnSpawn = false
 gui.DisplayOrder = 999
+gui.IgnoreGuiInset = true
 local parented = false
-for _, getP in ipairs({ function() return gethui and gethui() end, function() return CoreGui end }) do
-    local ok = pcall(function()
-        local p = getP()
-        if p then gui.Parent = p end
-    end)
-    if ok and gui.Parent then parented = true break end
+if UserInputService.TouchEnabled then
+    -- phones: PlayerGui is the most reliable place for touch input
+    pcall(function() gui.Parent = LocalPlayer:WaitForChild("PlayerGui", 5) end)
+    parented = gui.Parent ~= nil
+end
+if not parented then
+    for _, getP in ipairs({ function() return gethui and gethui() end, function() return CoreGui end }) do
+        local ok = pcall(function()
+            local p = getP()
+            if p then gui.Parent = p end
+        end)
+        if ok and gui.Parent then parented = true break end
+    end
 end
 if not parented then gui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
 
 local ON, OFF = Color3.fromRGB(60, 190, 100), Color3.fromRGB(190, 60, 70)
 local PANEL_W, PANEL_H = 360, 440
+if UserInputService.TouchEnabled then
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(800, 600)
+    PANEL_W = math.clamp(vp.X - 20, 240, 360)
+    PANEL_H = math.clamp(vp.Y - 20, 260, 440)
+end
 
 local function corner(o, r)
     local c = Instance.new("UICorner")
@@ -1162,7 +1449,7 @@ end
 
 local main = Instance.new("Frame")
 main.Size = UDim2.new(0, PANEL_W, 0, PANEL_H)
-main.Position = UDim2.new(0, 30, 0.5, -PANEL_H / 2)
+main.Position = UserInputService.TouchEnabled and UDim2.new(0.5, -PANEL_W / 2, 0.5, -PANEL_H / 2) or UDim2.new(0, 30, 0.5, -PANEL_H / 2)
 main.BackgroundColor3 = Color3.fromRGB(25, 25, 32)
 main.BorderSizePixel = 0
 main.ClipsDescendants = true
@@ -1222,7 +1509,7 @@ local function showTab(name)
     end
 end
 
-local tabNames = { "Main", "Cmds", "Text", "Ignore", "WL", "Log", "Stats" }
+local tabNames = { "Main", "Cmds", "Text", "Ignore", "Ranks", "Log", "Stats" }
 for i, n in ipairs(tabNames) do
     local b = mkButton(tabsBar, n, UDim2.new(1 / #tabNames, -2, 1, -6), UDim2.new((i - 1) / #tabNames, 1, 0, 3), Color3.fromRGB(45, 45, 60))
     b.TextSize = 11
@@ -1241,6 +1528,11 @@ local function mkRow(page, h)
     return row
 end
 
+local uiRefresh = {}
+syncUI = function()
+    for _, f in ipairs(uiRefresh) do pcall(f) end
+end
+
 local function addToggle(page, label, get, set)
     local row = mkRow(page, 28)
     mkLabel(row, label, UDim2.new(1, -66, 1, 0), UDim2.new(0, 8, 0, 0))
@@ -1250,6 +1542,7 @@ local function addToggle(page, label, get, set)
         btn.Text = v and "ON" or "OFF"
         btn.BackgroundColor3 = v and ON or OFF
     end
+    table.insert(uiRefresh, refresh)
     btn.MouseButton1Click:Connect(function()
         set(not get())
         refresh()
@@ -1293,6 +1586,7 @@ end
 sToggle(pMain, "Bot enabled (master)", "BotOn")
 sToggle(pMain, "Welcome joiners", "Welcome")
 sToggle(pMain, "Goodbye leavers", "Goodbye")
+sToggle(pMain, "Special rank welcomes", "RankWelcome")
 sToggle(pMain, "Reply to trigger/name", "TriggerReply")
 sToggle(pMain, "Smalltalk replies", "Smalltalk")
 sToggle(pMain, "Reply to greetings", "Greetings")
@@ -1300,7 +1594,8 @@ sToggle(pMain, "Smart replies (any topic)", "SmartReply")
 sToggle(pMain, "Reply to everyone's chat", "ReplyAll")
 sToggle(pMain, "AI mode (needs API key)", "AIMode")
 sToggle(pMain, "Chat commands", "Commands")
-sToggle(pMain, "Whitelist commands", "WLCommands")
+sToggle(pMain, "Rank commands", "WLCommands")
+sToggle(pMain, "Reply when command locked", "LockedReply")
 sToggle(pMain, "Owner-only replies", "OwnerReplies")
 sToggle(pMain, "Join counter", "JoinCounter")
 sToggle(pMain, "Player milestones", "Milestones")
@@ -1319,7 +1614,8 @@ local unloadBtn = mkButton(pMain, "Unload bot", UDim2.new(1, 0, 0, 28), nil, Col
 
 -- COMMANDS PAGE
 for _, name in ipairs(cmdOrder) do
-    addToggle(pages.Cmds, S.Prefix .. name,
+    local tag = commands[name].minRank > 0 and (" " .. rankIcon(commands[name].minRank)) or ""
+    addToggle(pages.Cmds, S.Prefix .. name .. tag,
         function() return not S.DisabledCmds[name] end,
         function(v) S.DisabledCmds[name] = (not v) or nil end)
 end
@@ -1328,8 +1624,14 @@ end
 addBox(pages.Text, "Welcome msg", "WelcomeMsg")
 addBox(pages.Text, "Welcome back msg", "WelcomeBackMsg")
 addBox(pages.Text, "Goodbye msg", "GoodbyeMsg")
+addBox(pages.Text, "✅ Welcome", "WelcomeWL")
+addBox(pages.Text, "⚓ Welcome", "WelcomeCaptain")
+addBox(pages.Text, "👑 Welcome", "WelcomeLegend")
+addBox(pages.Text, "✅ Goodbye", "GoodbyeWL")
+addBox(pages.Text, "⚓ Goodbye", "GoodbyeCaptain")
+addBox(pages.Text, "👑 Goodbye", "GoodbyeLegend")
 addBox(pages.Text, "Announcement", "AnnounceMsg")
-local hint = mkLabel(pages.Text, "Placeholders: {name} display name, {user} username, {count} players, {bot} bot name", UDim2.new(1, 0, 0, 40), nil, Enum.Font.Gotham, 11)
+local hint = mkLabel(pages.Text, "Placeholders: {name} display name or nickname, {user} username, {count} players, {bot} bot name, {rank} rank name", UDim2.new(1, 0, 0, 40), nil, Enum.Font.Gotham, 11)
 hint.TextWrapped = true
 hint.TextColor3 = Color3.fromRGB(170, 170, 190)
 
@@ -1380,54 +1682,112 @@ remIgn.MouseButton1Click:Connect(function()
     ignBox.Text = ""
 end)
 
--- WHITELIST PAGE
-local pWL = pages.WL
-local wlLabel = mkLabel(pWL, "", UDim2.new(1, 0, 0, 20), nil, Enum.Font.Gotham, 12)
-wlLabel.TextWrapped = true
-wlLabel.AutomaticSize = Enum.AutomaticSize.Y
+-- RANKS PAGE
+local pR = pages.Ranks
+local rankLabel = mkLabel(pR, "", UDim2.new(1, 0, 0, 20), nil, Enum.Font.Gotham, 12)
+rankLabel.TextWrapped = true
+rankLabel.AutomaticSize = Enum.AutomaticSize.Y
 local function refreshWL()
-    if #S.Whitelist == 0 then
-        wlLabel.Text = "Whitelisted players: (nobody)\nOnly you can use !follow !unfollow !come !save !summon."
-    else
-        local names = {}
-        for _, e in ipairs(S.Whitelist) do table.insert(names, e.name) end
-        wlLabel.Text = "Whitelisted players: " .. table.concat(names, ", ")
+    local groups = { {}, {}, {} }
+    for _, e in ipairs(S.Whitelist) do
+        local r = math.clamp(math.floor(tonumber(e.rank) or 1), 1, 3)
+        table.insert(groups[r], (e.nick and e.nick ~= "") and (e.name .. " (" .. e.nick .. ")") or e.name)
     end
+    local lines = {}
+    for r = 3, 1, -1 do
+        lines[#lines + 1] = RANKS[r].icon .. " " .. RANKS[r].name .. ": " .. (#groups[r] > 0 and table.concat(groups[r], ", ") or "(nobody)")
+    end
+    rankLabel.Text = table.concat(lines, "\n")
 end
+refreshWLHook = refreshWL
 refreshWL()
-local wlRow = mkRow(pWL, 28)
-local wlBox = Instance.new("TextBox")
-wlBox.Size = UDim2.new(1, -12, 0, 20)
-wlBox.Position = UDim2.new(0, 6, 0.5, -10)
-wlBox.BackgroundColor3 = Color3.fromRGB(50, 50, 65)
-wlBox.TextColor3 = Color3.new(1, 1, 1)
-wlBox.PlaceholderText = "exact Roblox username"
-wlBox.Font = Enum.Font.Gotham
-wlBox.TextSize = 12
-wlBox.ClearTextOnFocus = false
-wlBox.Text = ""
-wlBox.Parent = wlRow
-corner(wlBox)
-local addWL = mkButton(pWL, "Add to whitelist", UDim2.new(1, 0, 0, 26), nil, ON)
-local remWL = mkButton(pWL, "Remove from whitelist", UDim2.new(1, 0, 0, 26), nil, Color3.fromRGB(190, 120, 50))
-local wlHint = mkLabel(pWL, "Use the exact username, not the display name. Whitelisted players can make me follow them, come to them, save their position and summon me there. Only add people you trust.", UDim2.new(1, 0, 0, 56), nil, Enum.Font.Gotham, 11)
+
+local function wlInput(placeholder)
+    local row = mkRow(pR, 28)
+    local box = Instance.new("TextBox")
+    box.Size = UDim2.new(1, -12, 0, 20)
+    box.Position = UDim2.new(0, 6, 0.5, -10)
+    box.BackgroundColor3 = Color3.fromRGB(50, 50, 65)
+    box.TextColor3 = Color3.new(1, 1, 1)
+    box.PlaceholderText = placeholder
+    box.Font = Enum.Font.Gotham
+    box.TextSize = 12
+    box.ClearTextOnFocus = false
+    box.Text = ""
+    box.Parent = row
+    corner(box)
+    return box
+end
+local wlBox = wlInput("exact Roblox username")
+local nickBox = wlInput("nickname the bot uses (optional)")
+
+local function cleanNick(s)
+    s = s:gsub("%c", "")
+    s = s:gsub("^%s+", "")
+    s = s:gsub("%s+$", "")
+    return s:sub(1, 24)
+end
+
+local chosen = 1
+local rankBtn = mkButton(pR, "", UDim2.new(1, 0, 0, 26), nil, Color3.fromRGB(90, 90, 120))
+local function refreshRankBtn()
+    rankBtn.Text = "Rank to give: " .. RANKS[chosen].icon .. " " .. RANKS[chosen].name .. " (click to change)"
+end
+refreshRankBtn()
+rankBtn.MouseButton1Click:Connect(function()
+    chosen = chosen % 3 + 1
+    refreshRankBtn()
+end)
+
+local addWL = mkButton(pR, "Add / update player", UDim2.new(1, 0, 0, 26), nil, ON)
+local nickWL = mkButton(pR, "Set / clear nickname", UDim2.new(1, 0, 0, 26), nil, Color3.fromRGB(70, 90, 200))
+local remWL = mkButton(pR, "Remove rank", UDim2.new(1, 0, 0, 26), nil, Color3.fromRGB(190, 120, 50))
+local wlHint = mkLabel(pR, "Use the exact username, not the display name. 'Add / update' uses the rank shown above. Leave the nickname empty and press 'Set / clear nickname' to clear it. Legends can send your character anywhere, so only rank people you trust.", UDim2.new(1, 0, 0, 84), nil, Enum.Font.Gotham, 11)
 wlHint.TextWrapped = true
 wlHint.TextColor3 = Color3.fromRGB(170, 170, 190)
+
 addWL.MouseButton1Click:Connect(function()
     local id, nm = resolveUser(wlBox.Text)
     if not id then
-        addLog("sys", "Whitelist: couldn't find that username.")
+        addLog("sys", "Ranks: couldn't find that username.")
         return
     end
+    local nick = cleanNick(nickBox.Text)
     for _, e in ipairs(S.Whitelist) do
-        if e.id == id then wlBox.Text = "" return end
+        if e.id == id then
+            e.rank = chosen
+            if nick ~= "" then e.nick = nick end
+            refreshWL()
+            saveSettings()
+            addLog("sys", nm .. " is now " .. RANKS[chosen].name)
+            wlBox.Text, nickBox.Text = "", ""
+            return
+        end
     end
-    table.insert(S.Whitelist, { id = id, name = nm })
+    table.insert(S.Whitelist, { id = id, name = nm, nick = nick, rank = chosen })
     refreshWL()
     saveSettings()
-    addLog("sys", "Whitelisted " .. nm)
-    wlBox.Text = ""
+    addLog("sys", nm .. " is now " .. RANKS[chosen].name)
+    wlBox.Text, nickBox.Text = "", ""
 end)
+
+nickWL.MouseButton1Click:Connect(function()
+    local q = wlBox.Text:lower()
+    q = q:gsub("^%s+", "")
+    q = q:gsub("%s+$", "")
+    for _, e in ipairs(S.Whitelist) do
+        if e.name:lower() == q then
+            e.nick = cleanNick(nickBox.Text)
+            refreshWL()
+            saveSettings()
+            addLog("sys", "Nickname for " .. e.name .. " is now '" .. e.nick .. "'")
+            wlBox.Text, nickBox.Text = "", ""
+            return
+        end
+    end
+    addLog("sys", "That username doesn't have a rank yet.")
+end)
+
 remWL.MouseButton1Click:Connect(function()
     local q = wlBox.Text:lower()
     q = q:gsub("^%s+", "")
@@ -1437,11 +1797,11 @@ remWL.MouseButton1Click:Connect(function()
             table.remove(S.Whitelist, i)
             refreshWL()
             saveSettings()
-            addLog("sys", "Removed " .. e.name .. " from the whitelist")
+            addLog("sys", "Removed the rank from " .. e.name)
             break
         end
     end
-    wlBox.Text = ""
+    wlBox.Text, nickBox.Text = "", ""
 end)
 
 -- LOG PAGE
@@ -1492,8 +1852,10 @@ local function updateStats()
         "Commands used: " .. stats.cmds,
         "Chat replies: " .. stats.replies,
         "Joins since start: " .. joinCount,
+        "Ranked players: " .. #S.Whitelist,
         "AI mode: " .. ((S.AIMode and API_KEY ~= "") and "on" or "off"),
-        "Following: " .. (followToken and "yes" or "no"),
+        "Following: " .. (followName or "nobody"),
+        "Paused: " .. (os.clock() < pauseUntil and "yes" or "no"),
         "",
         "Leaderboard:",
     }
@@ -1501,6 +1863,32 @@ local function updateStats()
     if #arr == 0 then table.insert(lines, "  (no scores yet)") end
     for i = 1, math.min(5, #arr) do table.insert(lines, ("  %d. %s - %d"):format(i, arr[i].name, arr[i].pts)) end
     statsLabel.Text = table.concat(lines, "\n")
+end
+
+if UserInputService.TouchEnabled then
+    -- bigger touch targets
+    tabsBar.Size = UDim2.new(1, 0, 0, 36)
+    holder.Size = UDim2.new(1, 0, 1, -70)
+    holder.Position = UDim2.new(0, 0, 0, 70)
+    minimize.Size = UDim2.new(0, 40, 0, 28)
+    minimize.Position = UDim2.new(1, -44, 0, 3)
+    for _, d in ipairs(main:GetDescendants()) do
+        if d:IsA("Frame") and d.Parent:IsA("ScrollingFrame") and d.Size.Y.Offset == 28 then
+            d.Size = UDim2.new(d.Size.X.Scale, d.Size.X.Offset, 0, 38) -- setting rows
+        elseif d:IsA("TextButton") and d.Parent:IsA("ScrollingFrame") and d.Size.Y.Offset >= 24 and d.Size.Y.Offset <= 28 then
+            d.Size = UDim2.new(d.Size.X.Scale, d.Size.X.Offset, 0, 36) -- full-width buttons
+        end
+    end
+    for _, d in ipairs(main:GetDescendants()) do
+        if (d:IsA("TextButton") or d:IsA("TextBox")) and d.Size.Y.Offset == 20 then
+            d.Size = UDim2.new(d.Size.X.Scale, d.Size.X.Offset, 0, 30) -- toggles and text boxes
+            d.Position = UDim2.new(d.Position.X.Scale, d.Position.X.Offset, 0.5, -15)
+        end
+    end
+    -- floating show/hide button (replaces the RightShift hotkey)
+    local fab = mkButton(gui, "KX", UDim2.new(0, 46, 0, 46), UDim2.new(1, -60, 0.5, -23), Color3.fromRGB(70, 90, 200))
+    fab.TextSize = 14
+    fab.MouseButton1Click:Connect(function() main.Visible = not main.Visible end)
 end
 
 showTab("Main")
@@ -1585,13 +1973,17 @@ track(Players.PlayerAdded:Connect(function(plr)
         task.wait(2)
         if not alive or plr == LocalPlayer or isIgnored(plr) then return end
         if S.Welcome then
-            local msg = fmt(returning and S.WelcomeBackMsg or S.WelcomeMsg, {
-                name = plr.DisplayName, user = plr.Name, count = #Players:GetPlayers(), bot = S.BotName,
+            local rk = rankOf(plr)
+            local special = S.RankWelcome and rk >= 1 and rk <= 3
+            local tmpl = special and ({ S.WelcomeWL, S.WelcomeCaptain, S.WelcomeLegend })[rk]
+                or (returning and S.WelcomeBackMsg or S.WelcomeMsg)
+            local msg = fmt(tmpl, {
+                name = dn(plr), user = plr.Name, count = #Players:GetPlayers(), bot = S.BotName, rank = rankName(rk),
             })
-            if S.JoinCounter and not returning then
+            if S.JoinCounter and not returning and not special then
                 msg = msg .. (" (Player #%d to join since I started.)"):format(myJoin)
             end
-            say(msg)
+            say(msg, false, special and rk >= 3)
             stats.welcomed += 1
         end
         local count = #Players:GetPlayers()
@@ -1604,7 +1996,12 @@ end))
 
 track(Players.PlayerRemoving:Connect(function(plr)
     if S.Goodbye and plr ~= LocalPlayer and not isIgnored(plr) then
-        say(fmt(S.GoodbyeMsg, { name = plr.DisplayName, user = plr.Name, count = #Players:GetPlayers() - 1, bot = S.BotName }))
+        local rk = rankOf(plr)
+        local special = S.RankWelcome and rk >= 1 and rk <= 3
+        local tmpl = special and ({ S.GoodbyeWL, S.GoodbyeCaptain, S.GoodbyeLegend })[rk] or S.GoodbyeMsg
+        say(fmt(tmpl, {
+            name = dn(plr), user = plr.Name, count = #Players:GetPlayers() - 1, bot = S.BotName, rank = rankName(rk),
+        }), false, special and rk >= 3)
         stats.goodbyes += 1
     end
 end))
@@ -1628,7 +2025,7 @@ task.spawn(function()
                 local tips = {
                     S.AnnounceMsg,
                     "Say '" .. S.Trigger .. "' to chat with me!",
-                    "Bored? Try !trivia, !hangman or !numgame.",
+                    "Bored? Try !trivia, !hangman, !wyr or !numgame.",
                 }
                 i = i % #tips + 1
                 say(tips[i])
